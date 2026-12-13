@@ -1,0 +1,27 @@
+services:
+  - type: worker
+    name: student-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.6
+      - key: BOT_TOKEN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: SESSION_STR
+        sync: false
+      - key: TARGET_BOT
+        value: "@Nick_Bypass_Bot"
+      - key: FSUB_CHANNELS
+        value: "@ModAppsKing,@EduAppsKing"
+      - key: AUTO_DELETE
+        value: "60"
+      - key: OWNER_ID
+        sync: false
