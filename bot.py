@@ -76,6 +76,7 @@ OWNER_ID = _int_env("OWNER_ID", 0)
 AUTO_DELETE = _int_env("AUTO_DELETE", 60)
 WAIT_TIMEOUT = _int_env("WAIT_TIMEOUT", 60)
 START_PIC = os.environ.get("START_PIC", "").strip()
+BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.jpg")
 
 FSUB_CHANNELS = [
     c.strip()
@@ -85,15 +86,19 @@ FSUB_CHANNELS = [
 
 START_TEXT = os.environ.get(
     "START_TEXT",
-    "<b>👋 Hey!</b>\n\n"
-    "I'm your link bypass bot.\n"
-    "Send me any shortener link and I'll pull out the direct link — no ads, no waiting.\n\n"
-    "<b>How to use</b>\n"
-    "• Copy any short link\n"
-    "• Paste it here\n"
-    "• Get the direct link instantly\n\n"
-    "<blockquote><b>Powered By @ModAppsKing</b></blockquote>",
+    "🌸 <b>Welcome! I'm your Link Bypasser Bot</b>\n\n"
+    "⚡ Send me any shortened link and I'll bypass it instantly!\n\n"
+    "📣 Channel: <b>@ModAppsKing</b>",
 ).strip()
+
+ABOUT_TEXT = (
+    "<b>🤖 King Bypass Robot</b>\n\n"
+    "Send any shortener link — I'll return the direct link.\n"
+    "No ads, no waiting.\n\n"
+    "<blockquote><b>👑 Powered by @ModAppsKing</b></blockquote>"
+)
+
+CHANNEL_URL = os.environ.get("CHANNEL_URL", "https://t.me/ModAppsKing").strip()
 
 WAIT_TEXT = "🔗 <b>Bypassing…</b>\n<blockquote>{link}</blockquote>"
 FAIL_TEXT = ("❌ <b>No response from the service.</b>\n"
@@ -459,20 +464,53 @@ async def send_media(chat_id: int, message, reply_to: int | None, bot):
 # ------------------------------------------------------------------ handlers
 
 
+async def start_markup():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📣 Channel", url=CHANNEL_URL),
+         InlineKeyboardButton("ℹ️ About", callback_data="about")],
+    ])
+
+
+async def send_start(target, context):
+    markup = await start_markup()
+
+    # 1) repo me banner hai?
+    if os.path.exists(BANNER_PATH):
+        try:
+            with open(BANNER_PATH, "rb") as f:
+                return await target.reply_photo(
+                    f, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
+                )
+        except TelegramError:
+            log.warning("banner send failed", exc_info=True)
+
+    # 2) START_PIC url
+    if START_PIC:
+        try:
+            return await target.reply_photo(
+                START_PIC, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
+            )
+        except TelegramError:
+            log.warning("START_PIC failed", exc_info=True)
+
+    # 3) plain text
+    return await target.reply_text(
+        START_TEXT, parse_mode="HTML", reply_markup=markup,
+        disable_web_page_preview=True,
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_fsub(update, context):
         return
-    if START_PIC:
-        try:
-            await update.effective_message.reply_photo(
-                START_PIC, caption=START_TEXT, parse_mode="HTML"
-            )
-            return
-        except TelegramError:
-            log.warning("START_PIC failed, text bhej raha hoon", exc_info=True)
-    await update.effective_message.reply_text(
-        START_TEXT, parse_mode="HTML", disable_web_page_preview=True
-    )
+    await send_start(update.effective_message, context)
+
+
+async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    await q.message.reply_text(ABOUT_TEXT, parse_mode="HTML",
+                               disable_web_page_preview=True)
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -557,9 +595,7 @@ async def on_join_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await query.message.delete()
         except TelegramError:
             pass
-        await query.message.chat.send_message(
-            START_TEXT, parse_mode="HTML", disable_web_page_preview=True
-        )
+        await send_start(query.message.chat, context)
 
 
 async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -799,6 +835,7 @@ def main() -> None:
     app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_link))
     app.add_handler(CallbackQueryHandler(on_join_check, pattern="^check_join$"))
+    app.add_handler(CallbackQueryHandler(cmd_about, pattern="^about$"))
     app.add_error_handler(on_error)
 
     log.info("Student bot starting (target=%s)", TARGET_BOT)
