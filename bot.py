@@ -338,9 +338,23 @@ async def delete_later(messages: Iterable, delay: int) -> None:
             log.debug("delete failed", exc_info=True)
 
 
-def looks_like_link(text: str) -> bool:
-    t = (text or "").strip()
-    return t.startswith(("http://", "https://", "t.me/", "www.")) or "://" in t
+URL_RE = re.compile(
+    r"(https?://[^\s]+"
+    r"|(?:www\.)?[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}(?:/[^\s]*)?)"
+)
+
+
+def extract_link(text: str) -> str | None:
+    """Message me se pehla link nikaalo (scheme na ho to https:// laga do)."""
+    if not text:
+        return None
+    m = URL_RE.search(text)
+    if not m:
+        return None
+    link = m.group(1).strip().strip(".,);]'\"")
+    if not link.startswith(("http://", "https://")):
+        link = "https://" + link
+    return link if "." in link else None
 
 
 def url_buttons(reply_markup):
@@ -498,10 +512,12 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not message or not message.text:
         return
 
-    link = message.text.strip()
-    if not looks_like_link(link):
+    log.info("incoming text: %r", message.text[:120])
+    link = extract_link(message.text)
+    if not link:
         await message.reply_text("Send me a valid link.")
         return
+    log.info("extracted link: %s", link)
 
     if not await check_fsub(update, context):
         return
