@@ -55,6 +55,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logging.getLogger("telethon").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("student-bot")
 
 
@@ -116,7 +117,7 @@ class TargetBridge:
             log.exception("queue put failed")
 
     async def ask(self, link: str, timeout: int = WAIT_TIMEOUT):
-        """Link bhejo aur target bot ka media wala reply return karo."""
+        """Link bhejo. Media mile to woh, warna target bot ka text reply return karo."""
         async with self.lock:
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -125,14 +126,32 @@ class TargetBridge:
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
+            last_text = None
+
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    if last_text is not None:
+                        return last_text
                     raise asyncio.TimeoutError("target bot reply timeout")
-                msg = await asyncio.wait_for(self.queue.get(), timeout=remaining)
+
+                try:
+                    msg = await asyncio.wait_for(self.queue.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    if last_text is not None:
+                        return last_text
+                    raise
+
                 if getattr(msg, "media", None):
                     return msg
-                log.info("target bot text reply skipped: %s", (msg.message or "")[:80])
+
+                text = (msg.message or "").strip()
+                log.info("target bot text reply: %s", text[:120])
+                last_text = msg
+
+                low = text.lower()
+                if any(k in low for k in ("join", "subscribe", "channel")):
+                    return msg  # user ko dikhana hai
 
 
 # ------------------------------------------------------------------ helpers
@@ -308,6 +327,42 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("target request failed")
         await wait_msg.edit_text(FAIL_TEXT.format(link=link), parse_mode=ParseMode.HTML)
         asyncio.create_task(delete_later([wait_msg], AUTO_DELETE))
+        return
+
+    if not getattr(target_msg, "media", None):
+        # target bot ne file nahi, koi message bheja (join-required / error)
+        txt = (target_msg.message or "").strip() or "No response from the service."
+        markup = None
+        try:
+            rows, urls = [], []
+            rm = getattr(target_msg, "reply_markup", None)
+            if rm is not None:
+                for row in getattr(rm, "rows", []):
+                    btn_row = []
+                    for b in getattr(row, "buttons", []):
+                        url = getattr(b, "url", None)
+                        if url:
+                            btn_row.append(InlineKeyboardButton(b.text, url=url))
+                            urls.append(url)
+                    if btn_row:
+                        rows.append(btn_row)
+                if rows:
+                    markup = InlineKeyboardMarkup(rows)
+            log.info("returning target text to user (%d buttons)", len(urls))
+        except Exception:
+            log.debug("button parse failed", exc_info=True)
+
+        try:
+            await wait_msg.delete()
+        except TelegramError:
+            pass
+        notice = await message.reply_text(
+            f"<b>⚠️ Service says:</b>\n\n{txt}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        asyncio.create_task(delete_later([notice, message], AUTO_DELETE))
         return
 
     try:
