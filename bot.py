@@ -197,6 +197,15 @@ def rebrand_with_entities(text: str, entities):
 
 
 # Telethon class name -> PTB entity type
+_ENTITY_MAP = {
+    name: getattr(MessageEntity, name, None)
+    for name in (
+        "BOLD", "ITALIC", "UNDERLINE", "STRIKETHROUGH", "CODE", "PRE",
+        "SPOILER", "BLOCKQUOTE", "EXPANDABLE_BLOCKQUOTE", "URL", "TEXT_LINK",
+        "MENTION", "HASHTAG", "CASHTAG", "BOT_COMMAND",
+    )
+}
+
 _TL_TO_PTB = {
     "MessageEntityBold": "BOLD",
     "MessageEntityItalic": "ITALIC",
