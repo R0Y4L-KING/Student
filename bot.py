@@ -19,8 +19,10 @@ Env vars (Render pe set karo):
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import logging
+import re
 import os
 import threading
 import time
@@ -150,8 +152,20 @@ class TargetBridge:
                 last_text = msg
 
                 low = text.lower()
-                if any(k in low for k in ("join", "subscribe", "channel")):
-                    return msg  # user ko dikhana hai
+
+                # join / subscribe wali demand -> user ko dikhana hai
+                if any(k in low for k in ("join", "subscribe", "must join")):
+                    return msg
+
+                # status / waiting messages -> ignore karke aage wait karo
+                if any(k in low for k in ("fetching", "processing", "please wait",
+                                          "downloading", "uploading", "loading")):
+                    continue
+
+                # bypass result / koi bhi final text -> turant return
+                if ("bypassed link" in low or "original link" in low
+                        or "http://" in low or "https://" in low):
+                    return msg
 
 
 # ------------------------------------------------------------------ helpers
@@ -215,6 +229,23 @@ async def delete_later(messages: Iterable, delay: int) -> None:
             log.debug("delete failed", exc_info=True)
 
 
+def rebrand(text: str) -> str:
+    """Target bot ke naam ko apne naam se badlo."""
+    if not text:
+        return text
+    out = text.replace("@Nick_Bypass_Bot", "@ModAppsKing")
+    out = out.replace("Nick_Bypass_Bot", "ModAppsKing")
+    out = out.replace("@nickbypassbot", "@ModAppsKing")
+    return out
+
+
+def to_html(text: str) -> str:
+    """Escape karo aur links ko bold banao."""
+    esc = html.escape(rebrand(text))
+    esc = re.sub(r"(https?://[^\s<]+)", r"<b>\1</b>", esc)
+    return esc
+
+
 def looks_like_link(text: str) -> bool:
     t = (text or "").strip()
     return t.startswith(("http://", "https://", "t.me/", "www.")) or "://" in t
@@ -222,7 +253,8 @@ def looks_like_link(text: str) -> bool:
 
 async def send_media(chat_id: int, message, reply_to: int | None, bot):
     """Telethon message ka media PTB se bhejo."""
-    caption = (message.message or "").strip()[:1024] or None
+    raw_caption = (message.message or "").strip()
+    caption = rebrand(raw_caption)[:1024] or None
     buf = io.BytesIO()
     await message.download_media(file=buf)
     buf.seek(0)
@@ -357,7 +389,7 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except TelegramError:
             pass
         notice = await message.reply_text(
-            f"<b>⚠️ Service says:</b>\n\n{txt}",
+            to_html(txt),
             parse_mode=ParseMode.HTML,
             reply_markup=markup,
             disable_web_page_preview=True,
