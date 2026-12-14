@@ -122,55 +122,58 @@ def rebrand(text: str) -> str:
 
 
 def rebrand_with_entities(text: str, entities):
-    """Text replace karo aur entity offsets shift karo."""
-    if not entities:
-        return text, []
+    """Text replace karo aur entity offsets ko sahi se remap karo."""
+    OLD_NAMES = ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
+                 "Nick_Bypass_Bot", "Nick Bypass Bot")
+    NEW_NAME = "@ModAppsKing"
 
-    shifts: list[tuple[int, int]] = []  # (position, delta)
-    for old in ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
-                "Nick_Bypass_Bot", "Nick Bypass Bot"):
-        start = 0
-        while True:
-            idx = text.find(old, start)
-            if idx == -1:
+    # non-overlapping replacements (lambe pattern pehle)
+    patterns = sorted(OLD_NAMES, key=len, reverse=True)
+    repls = []          # (start, old_len, new_len)
+    pieces = []
+    i = 0
+    while i < len(text):
+        for pat in patterns:
+            if text.startswith(pat, i):
+                repls.append((i, len(pat), len(NEW_NAME)))
+                pieces.append(NEW_NAME)
+                i += len(pat)
                 break
-            shifts.append((idx, len("@ModAppsKing") - len(old)))
-            start = idx + len(old)
+        else:
+            pieces.append(text[i])
+            i += 1
 
-    new_text = text
-    for old in ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
-                "Nick_Bypass_Bot", "Nick Bypass Bot"):
-        new_text = new_text.replace(old, "@ModAppsKing")
+    if not repls:
+        return text, entities
 
-    if not shifts:
-        return new_text, entities
+    new_text = "".join(pieces)
 
-    shifts.sort()
+    def map_pos(pos: int) -> int:
+        shift = 0
+        for s, ol, nl in repls:
+            if pos >= s + ol:
+                shift += nl - ol
+            elif pos > s:
+                return s + shift          # replacement ke andar -> uske shuru pe
+        return pos + shift
+
     out = []
-    for e in entities:
-        delta = 0
-        for pos, d in shifts:
-            if pos + 16 <= e.offset:  # entity poore replacement ke baad
-                delta += d
-            elif pos < e.offset < pos + 16:
-                delta += 0
-        new_e = e
+    for e in entities or []:
+        a = map_pos(e.offset)
+        b = map_pos(e.offset + e.length)
+        a = max(0, min(a, len(new_text)))
+        b = max(a, min(b, len(new_text)))
+        if b <= a:
+            continue
         try:
-            new_e.offset = max(0, e.offset + delta)
+            e.offset, e.length = a, b - a
         except Exception:
-            pass
-        out.append(new_e)
+            continue
+        out.append(e)
+
+    out.sort(key=lambda x: (x.offset, x.length))
     return new_text, out
 
-
-_ENTITY_MAP = {
-    name: getattr(MessageEntity, name, None)
-    for name in (
-        "BOLD", "ITALIC", "UNDERLINE", "STRIKETHROUGH", "CODE", "PRE",
-        "SPOILER", "BLOCKQUOTE", "EXPANDABLE_BLOCKQUOTE", "URL", "TEXT_LINK",
-        "MENTION", "HASHTAG", "CASHTAG", "BOT_COMMAND",
-    )
-}
 
 # Telethon class name -> PTB entity type
 _TL_TO_PTB = {
@@ -480,15 +483,16 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         raw = (target_msg.message or "").strip() or "No response from the service."
         text, ents = rebrand_with_entities(raw, convert_entities(target_msg.entities))
         markup = url_buttons(getattr(target_msg, "reply_markup", None))
+        log.info("sending text: len=%d entities=%d", len(text), len(ents))
         try:
             sent = await message.reply_text(
-                text, entities=ents, reply_markup=markup,
+                text, entities=ents or None, reply_markup=markup,
                 disable_web_page_preview=True,
             )
-        except TelegramError:
-            log.exception("text send failed, plain bhej raha hoon")
+        except TelegramError as exc:
+            log.warning("entity send failed (%s) — entities drop karke retry", exc)
             sent = await message.reply_text(
-                rebrand(raw), reply_markup=markup, disable_web_page_preview=True
+                text, reply_markup=markup, disable_web_page_preview=True
             )
         asyncio.create_task(delete_later([sent, message], AUTO_DELETE))
         return
@@ -513,14 +517,70 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ------------------------------------------------------------------ health
 
 
+START_TIME = time.time()
+
+
 class _HealthHandler(BaseHTTPRequestHandler):
+    server_version = "StudentBot/1.0"
+
+    def _status(self):
+        up = int(time.time() - START_TIME)
+        h, rem = divmod(up, 3600)
+        m, s = divmod(rem, 60)
+        session = "connected" if (tclient and tclient.is_connected()) else "offline"
+        return h, m, s, session
+
     def do_GET(self):
-        body = b"ok"
+        if self.path.rstrip("/") in ("/health", "/ping"):
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        h, m, s, session = self._status()
+        online = session == "connected"
+        colour = "#22d39a" if online else "#ff5c5c"
+        body = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Student Bot</title>
+<style>
+  *{{box-sizing:border-box}}
+  body{{margin:0;min-height:100vh;display:grid;place-items:center;
+       font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+       background:radial-gradient(700px 500px at 50% -10%,#0d2b25,#06110f 70%);color:#e9fbf4;
+       padding:24px}}
+  .card{{width:100%;max-width:420px;background:rgba(255,255,255,.05);
+        border:1px solid rgba(126,255,214,.16);border-radius:20px;padding:26px 22px;text-align:center}}
+  .dot{{width:11px;height:11px;border-radius:50%;background:{colour};display:inline-block;
+       margin-right:7px;box-shadow:0 0 12px {colour}}}
+  h1{{margin:0 0 4px;font-size:21px;letter-spacing:-.02em}}
+  .sub{{margin:0 0 20px;color:#7f9c93;font-size:13px}}
+  .row{{display:flex;justify-content:space-between;padding:11px 0;font-size:13.5px;
+       border-top:1px solid rgba(126,255,214,.12)}}
+  .row span:first-child{{color:#7f9c93}}
+  .row span:last-child{{font-weight:700}}
+  .foot{{margin-top:18px;font-size:11.5px;color:#5f7f76}}
+</style></head>
+<body><div class="card">
+  <h1>Student Bot</h1>
+  <p class="sub"><span class="dot"></span>{'Service online' if online else 'Service starting'}</p>
+  <div class="row"><span>Status</span><span>{'✅ Running' if online else '⏳ Connecting'}</span></div>
+  <div class="row"><span>Uptime</span><span>{h}h {m}m {s}s</span></div>
+  <div class="row"><span>Target bot</span><span>{TARGET_BOT}</span></div>
+  <div class="row"><span>Session</span><span>{session}</span></div>
+  <div class="row"><span>Auto delete</span><span>{AUTO_DELETE}s</span></div>
+  <p class="foot">Powered by @ModAppsKing</p>
+</div></body></html>"""
+        data = body.encode()
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
 
     def log_message(self, *args):
         pass
