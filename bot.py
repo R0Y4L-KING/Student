@@ -96,7 +96,9 @@ START_TEXT = os.environ.get(
 ).strip()
 
 WAIT_TEXT = "🔗 <b>Bypassing…</b>\n<blockquote>{link}</blockquote>"
-FAIL_TEXT = "❌ <b>Could not fetch this link.</b>\n<blockquote>{link}</blockquote>"
+FAIL_TEXT = ("❌ <b>No response from the service.</b>\n"
+             "<blockquote>{link}</blockquote>\n"
+             "Try again in a minute, or send /status.")
 
 # ------------------------------------------------------------------ state
 
@@ -244,6 +246,7 @@ class TargetBridge:
             while not self.queue.empty():
                 self.queue.get_nowait()
 
+            log.info("→ sending to %s: %s", self.target, link[:60])
             await self.client.send_message(self.target, link)
 
             loop = asyncio.get_running_loop()
@@ -257,6 +260,7 @@ class TargetBridge:
                 msg = await asyncio.wait_for(self.queue.get(), timeout=remaining)
 
                 if getattr(msg, "media", None):
+                    log.info("← media received from target")
                     return msg
 
                 text = (msg.message or "").strip()
@@ -657,7 +661,7 @@ def main() -> None:
     app.add_error_handler(on_error)
 
     log.info("Student bot starting (target=%s)", TARGET_BOT)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
 
 if __name__ == "__main__":
