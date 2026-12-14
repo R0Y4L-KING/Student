@@ -1,29 +1,26 @@
 """
 Student Bot
 -----------
-User link bhejta hai -> bot usko TARGET_BOT (@Nick_Bypass_Bot) ko forward karta hai
-(Telethon user session se) -> target bot jo file bhejta hai wo user ko deliver hoti hai
+User link bhejta hai -> bot usko TARGET_BOT (@Nick_Bypass_Bot) ko bhejta hai
+(Telethon user session se) -> target bot ka jawab (text ya file) user ko deliver
 -> AUTO_DELETE seconds baad bot ka message + user ka message dono delete.
 
-Env vars (Render pe set karo):
-  BOT_TOKEN      - bot token (@BotFather)
-  API_ID         - my.telegram.org se
-  API_HASH       - my.telegram.org se
-  SESSION_STR    - Telethon StringSession (user account)
-  TARGET_BOT     - default @Nick_Bypass_Bot
-  FSUB_CHANNELS  - @ModAppsKing,@EduAppsKing
-  AUTO_DELETE    - 60 (seconds)
-  OWNER_ID       - aapki numeric user id
+Env vars:
+  BOT_TOKEN, API_ID, API_HASH, SESSION_STR
+  TARGET_BOT      default @Nick_Bypass_Bot
+  FSUB_CHANNELS   default @ModAppsKing,@EduAppsKing
+  AUTO_DELETE     default 60   (0 = delete nahi)
+  WAIT_TIMEOUT    default 60
+  OWNER_ID, START_PIC (optional URL)
 """
 
 from __future__ import annotations
 
 import asyncio
-import html
 import io
 import logging
-import re
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -35,9 +32,10 @@ from telegram import (
     ChatMemberOwner,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MessageEntity,
     Update,
 )
-from telegram.constants import ChatAction, ParseMode
+from telegram.constants import ChatAction
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
@@ -56,8 +54,8 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
     level=logging.INFO,
 )
-logging.getLogger("telethon").setLevel(logging.WARNING)
-logging.getLogger("httpx").setLevel(logging.WARNING)
+for noisy in ("telethon", "httpx", "telegram.ext.Application"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 log = logging.getLogger("student-bot")
 
 
@@ -76,7 +74,8 @@ SESSION_STR = os.environ.get("SESSION_STR", "").strip()
 TARGET_BOT = os.environ.get("TARGET_BOT", "@Nick_Bypass_Bot").strip()
 OWNER_ID = _int_env("OWNER_ID", 0)
 AUTO_DELETE = _int_env("AUTO_DELETE", 60)
-WAIT_TIMEOUT = _int_env("WAIT_TIMEOUT", 180)
+WAIT_TIMEOUT = _int_env("WAIT_TIMEOUT", 60)
+START_PIC = os.environ.get("START_PIC", "").strip()
 
 FSUB_CHANNELS = [
     c.strip()
@@ -86,17 +85,135 @@ FSUB_CHANNELS = [
 
 START_TEXT = os.environ.get(
     "START_TEXT",
-    "<b>👋 Welcome!</b>\n\n"
-    "Send me any link and I will fetch the file for you.",
+    "<b>👋 Hey!</b>\n\n"
+    "I'm your link bypass bot.\n"
+    "Send me any shortener link and I'll pull out the direct link — no ads, no waiting.\n\n"
+    "<b>How to use</b>\n"
+    "• Copy any short link\n"
+    "• Paste it here\n"
+    "• Get the direct link instantly\n\n"
+    "<blockquote><b>Powered By @ModAppsKing</b></blockquote>",
 ).strip()
 
-WAIT_TEXT = "⏳ <b>Fetching your file…</b>\n<code>{link}</code>"
-FAIL_TEXT = "❌ <b>Could not fetch this link.</b>\n<code>{link}</code>\n\nPlease try again later."
+WAIT_TEXT = "🔗 <b>Bypassing…</b>\n<blockquote>{link}</blockquote>"
+FAIL_TEXT = "❌ <b>Could not fetch this link.</b>\n<blockquote>{link}</blockquote>"
 
 # ------------------------------------------------------------------ state
 
 bridge: "TargetBridge | None" = None
 tclient: TelegramClient | None = None
+
+STATUS_WORDS = (
+    "fetching", "processing", "please wait", "wait a", "downloading",
+    "uploading", "loading", "bypassing", "checking", "working on",
+)
+
+
+# ------------------------------------------------------------------ rebrand
+
+def rebrand(text: str) -> str:
+    """Target bot ka naam apne naam se badlo."""
+    if not text:
+        return text
+    for old in ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
+                "Nick_Bypass_Bot", "Nick Bypass Bot"):
+        text = text.replace(old, "@ModAppsKing")
+    return text
+
+
+def rebrand_with_entities(text: str, entities):
+    """Text replace karo aur entity offsets shift karo."""
+    if not entities:
+        return text, []
+
+    shifts: list[tuple[int, int]] = []  # (position, delta)
+    for old in ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
+                "Nick_Bypass_Bot", "Nick Bypass Bot"):
+        start = 0
+        while True:
+            idx = text.find(old, start)
+            if idx == -1:
+                break
+            shifts.append((idx, len("@ModAppsKing") - len(old)))
+            start = idx + len(old)
+
+    new_text = text
+    for old in ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
+                "Nick_Bypass_Bot", "Nick Bypass Bot"):
+        new_text = new_text.replace(old, "@ModAppsKing")
+
+    if not shifts:
+        return new_text, entities
+
+    shifts.sort()
+    out = []
+    for e in entities:
+        delta = 0
+        for pos, d in shifts:
+            if pos + 16 <= e.offset:  # entity poore replacement ke baad
+                delta += d
+            elif pos < e.offset < pos + 16:
+                delta += 0
+        new_e = e
+        try:
+            new_e.offset = max(0, e.offset + delta)
+        except Exception:
+            pass
+        out.append(new_e)
+    return new_text, out
+
+
+_ENTITY_MAP = {
+    name: getattr(MessageEntity, name, None)
+    for name in (
+        "BOLD", "ITALIC", "UNDERLINE", "STRIKETHROUGH", "CODE", "PRE",
+        "SPOILER", "BLOCKQUOTE", "EXPANDABLE_BLOCKQUOTE", "URL", "TEXT_LINK",
+        "MENTION", "HASHTAG", "CASHTAG", "BOT_COMMAND",
+    )
+}
+
+# Telethon class name -> PTB entity type
+_TL_TO_PTB = {
+    "MessageEntityBold": "BOLD",
+    "MessageEntityItalic": "ITALIC",
+    "MessageEntityUnderline": "UNDERLINE",
+    "MessageEntityStrike": "STRIKETHROUGH",
+    "MessageEntityCode": "CODE",
+    "MessageEntityPre": "PRE",
+    "MessageEntitySpoiler": "SPOILER",
+    "MessageEntityBlockquote": "BLOCKQUOTE",
+    "MessageEntityExpandableBlockquote": "EXPANDABLE_BLOCKQUOTE",
+    "MessageEntityUrl": "URL",
+    "MessageEntityTextUrl": "TEXT_LINK",
+    "MessageEntityMention": "MENTION",
+    "MessageEntityHashtag": "HASHTAG",
+    "MessageEntityCashtag": "CASHTAG",
+    "MessageEntityBotCommand": "BOT_COMMAND",
+}
+
+
+def convert_entities(tg_entities) -> list[MessageEntity]:
+    """Telethon entities -> PTB entities (blockquote/bold/links waisa hi rahe)."""
+    out: list[MessageEntity] = []
+    for e in tg_entities or []:
+        key = _TL_TO_PTB.get(type(e).__name__)
+        kind = _ENTITY_MAP.get(key) if key else None
+        if not kind:
+            continue
+        try:
+            if key == "PRE":
+                out.append(MessageEntity(kind, e.offset, e.length,
+                                         language=getattr(e, "language", None) or ""))
+            elif key == "TEXT_LINK":
+                out.append(MessageEntity(kind, e.offset, e.length, url=e.url))
+            else:
+                out.append(MessageEntity(kind, e.offset, e.length))
+        except Exception:
+            log.debug("entity convert failed: %s", type(e).__name__, exc_info=True)
+    return out
+
+
+# ------------------------------------------------------------------ bridge
 
 
 class TargetBridge:
@@ -115,11 +232,11 @@ class TargetBridge:
     async def _on_message(self, event) -> None:
         try:
             await self.queue.put(event.message)
-        except Exception:  # pragma: no cover
+        except Exception:
             log.exception("queue put failed")
 
     async def ask(self, link: str, timeout: int = WAIT_TIMEOUT):
-        """Link bhejo. Media mile to woh, warna target bot ka text reply return karo."""
+        """Link bhejo. Media ya final text jo pehle aaye woh return karo."""
         async with self.lock:
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -128,44 +245,33 @@ class TargetBridge:
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
-            last_text = None
 
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    if last_text is not None:
-                        return last_text
                     raise asyncio.TimeoutError("target bot reply timeout")
 
-                try:
-                    msg = await asyncio.wait_for(self.queue.get(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    if last_text is not None:
-                        return last_text
-                    raise
+                msg = await asyncio.wait_for(self.queue.get(), timeout=remaining)
 
                 if getattr(msg, "media", None):
                     return msg
 
                 text = (msg.message or "").strip()
-                log.info("target bot text reply: %s", text[:120])
-                last_text = msg
-
                 low = text.lower()
+                log.info("target text: %s", text[:100])
 
-                # join / subscribe wali demand -> user ko dikhana hai
-                if any(k in low for k in ("join", "subscribe", "must join")):
+                # join / subscribe demand -> user ko dikhana hai
+                if "join" in low or "subscribe" in low:
                     return msg
 
-                # status / waiting messages -> ignore karke aage wait karo
-                if any(k in low for k in ("fetching", "processing", "please wait",
-                                          "downloading", "uploading", "loading")):
+                # sirf status messages skip karo
+                if any(w in low for w in STATUS_WORDS) and not (
+                    "http://" in low or "https://" in low
+                ):
                     continue
 
-                # bypass result / koi bhi final text -> turant return
-                if ("bypassed link" in low or "original link" in low
-                        or "http://" in low or "https://" in low):
-                    return msg
+                # baaki har text final hai
+                return msg
 
 
 # ------------------------------------------------------------------ helpers
@@ -177,14 +283,11 @@ async def is_joined(bot, user_id: int, channel: str) -> bool:
     except BadRequest:
         return False
     except TelegramError:
-        return True  # check fail ho to user ko block mat karo
-    return isinstance(
-        member, (ChatMemberMember, ChatMemberAdministrator, ChatMemberOwner)
-    )
+        return True
+    return isinstance(member, (ChatMemberMember, ChatMemberAdministrator, ChatMemberOwner))
 
 
 async def check_fsub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """False return karta hai agar user ko join karna hai (aur prompt bhej deta hai)."""
     if not FSUB_CHANNELS:
         return True
     user = update.effective_user
@@ -195,7 +298,6 @@ async def check_fsub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
     for ch in FSUB_CHANNELS:
         if not await is_joined(context.bot, user.id, ch):
             missing.append(ch)
-
     if not missing:
         return True
 
@@ -209,7 +311,7 @@ async def check_fsub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
         "<b>🔒 Join required</b>\n\n"
         "Please join the channels below, then tap <b>I have joined</b>.",
         reply_markup=InlineKeyboardMarkup(buttons),
-        parse_mode=ParseMode.HTML,
+        parse_mode="HTML",
     )
     return False
 
@@ -229,56 +331,51 @@ async def delete_later(messages: Iterable, delay: int) -> None:
             log.debug("delete failed", exc_info=True)
 
 
-def rebrand(text: str) -> str:
-    """Target bot ke naam ko apne naam se badlo."""
-    if not text:
-        return text
-    out = text.replace("@Nick_Bypass_Bot", "@ModAppsKing")
-    out = out.replace("Nick_Bypass_Bot", "ModAppsKing")
-    out = out.replace("@nickbypassbot", "@ModAppsKing")
-    return out
-
-
-def to_html(text: str) -> str:
-    """Escape karo aur links ko bold banao."""
-    esc = html.escape(rebrand(text))
-    esc = re.sub(r"(https?://[^\s<]+)", r"<b>\1</b>", esc)
-    return esc
-
-
 def looks_like_link(text: str) -> bool:
     t = (text or "").strip()
     return t.startswith(("http://", "https://", "t.me/", "www.")) or "://" in t
 
 
+def url_buttons(reply_markup):
+    rows = []
+    try:
+        for row in getattr(reply_markup, "rows", []) or []:
+            btn_row = []
+            for b in getattr(row, "buttons", []) or []:
+                url = getattr(b, "url", None)
+                if url:
+                    btn_row.append(InlineKeyboardButton(b.text, url=url))
+            if btn_row:
+                rows.append(btn_row)
+    except Exception:
+        log.debug("button parse failed", exc_info=True)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
 async def send_media(chat_id: int, message, reply_to: int | None, bot):
-    """Telethon message ka media PTB se bhejo."""
-    raw_caption = (message.message or "").strip()
-    caption = rebrand(raw_caption)[:1024] or None
     buf = io.BytesIO()
     await message.download_media(file=buf)
     buf.seek(0)
-    size = buf.getbuffer().nbytes
-    if not size:
+    if not buf.getbuffer().nbytes:
         raise ValueError("empty download")
 
-    name = None
-    try:
-        if message.file and message.file.name:
-            name = message.file.name
-    except Exception:
-        name = None
-    name = name or f"file_{int(time.time())}"
+    raw = (message.message or "").strip()
+    caption, ents = rebrand_with_entities(raw, convert_entities(message.entities))
+    caption = caption[:1024] or None
+    if caption and len(ents) and ents[-1].offset + ents[-1].length > len(caption):
+        ents = [e for e in ents if e.offset + e.length <= len(caption)]
 
-    kwargs = dict(caption=caption, parse_mode=ParseMode.HTML, reply_to_message_id=reply_to)
+    name = getattr(getattr(message, "file", None), "name", None) or f"file_{int(time.time())}"
+    mime = getattr(getattr(message, "file", None), "mime_type", "") or ""
+    kwargs = dict(caption=caption, entities=ents, reply_to_message_id=reply_to)
 
     if getattr(message, "photo", None):
         return await bot.send_photo(chat_id=chat_id, photo=buf, **kwargs)
-    if getattr(message, "video", None) or (message.file and "video" in (message.file.mime_type or "")):
+    if getattr(message, "video", None) or "video" in mime:
         return await bot.send_video(chat_id=chat_id, video=buf, supports_streaming=True, **kwargs)
     if getattr(message, "voice", None):
         return await bot.send_voice(chat_id=chat_id, voice=buf, **kwargs)
-    if getattr(message, "audio", None):
+    if getattr(message, "audio", None) or "audio" in mime:
         return await bot.send_audio(chat_id=chat_id, audio=buf, **kwargs)
     return await bot.send_document(chat_id=chat_id, document=buf, filename=name, **kwargs)
 
@@ -289,15 +386,23 @@ async def send_media(chat_id: int, message, reply_to: int | None, bot):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_fsub(update, context):
         return
+    if START_PIC:
+        try:
+            await update.effective_message.reply_photo(
+                START_PIC, caption=START_TEXT, parse_mode="HTML"
+            )
+            return
+        except TelegramError:
+            log.warning("START_PIC failed, text bhej raha hoon", exc_info=True)
     await update.effective_message.reply_text(
-        START_TEXT, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+        START_TEXT, parse_mode="HTML", disable_web_page_preview=True
     )
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     u = update.effective_user
     if u:
-        await update.effective_message.reply_text(f"<code>{u.id}</code>", parse_mode=ParseMode.HTML)
+        await update.effective_message.reply_text(f"<code>{u.id}</code>", parse_mode="HTML")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -308,8 +413,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"<b>Status</b>\n"
         f"Target bot: <code>{TARGET_BOT}</code>\n"
         f"Session: {'✅ connected' if ready else '❌ not connected'}\n"
-        f"Auto delete: {AUTO_DELETE}s",
-        parse_mode=ParseMode.HTML,
+        f"Auto delete: {AUTO_DELETE}s | Timeout: {WAIT_TIMEOUT}s",
+        parse_mode="HTML",
     )
 
 
@@ -321,7 +426,9 @@ async def on_join_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await query.message.delete()
         except TelegramError:
             pass
-        await query.message.chat.send_message(START_TEXT, parse_mode=ParseMode.HTML)
+        await query.message.chat.send_message(
+            START_TEXT, parse_mode="HTML", disable_web_page_preview=True
+        )
 
 
 async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -342,66 +449,24 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     wait_msg = await message.reply_text(
-        WAIT_TEXT.format(link=link), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+        WAIT_TEXT.format(link=link), parse_mode="HTML", disable_web_page_preview=True
     )
     try:
-        await context.bot.send_chat_action(message.chat_id, ChatAction.UPLOAD_DOCUMENT)
+        await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
     except TelegramError:
         pass
 
     try:
         target_msg = await bridge.ask(link)
     except asyncio.TimeoutError:
-        await wait_msg.edit_text(FAIL_TEXT.format(link=link), parse_mode=ParseMode.HTML)
+        await wait_msg.edit_text(FAIL_TEXT.format(link=link), parse_mode="HTML",
+                                 disable_web_page_preview=True)
         asyncio.create_task(delete_later([wait_msg], AUTO_DELETE))
         return
     except Exception:
         log.exception("target request failed")
-        await wait_msg.edit_text(FAIL_TEXT.format(link=link), parse_mode=ParseMode.HTML)
-        asyncio.create_task(delete_later([wait_msg], AUTO_DELETE))
-        return
-
-    if not getattr(target_msg, "media", None):
-        # target bot ne file nahi, koi message bheja (join-required / error)
-        txt = (target_msg.message or "").strip() or "No response from the service."
-        markup = None
-        try:
-            rows, urls = [], []
-            rm = getattr(target_msg, "reply_markup", None)
-            if rm is not None:
-                for row in getattr(rm, "rows", []):
-                    btn_row = []
-                    for b in getattr(row, "buttons", []):
-                        url = getattr(b, "url", None)
-                        if url:
-                            btn_row.append(InlineKeyboardButton(b.text, url=url))
-                            urls.append(url)
-                    if btn_row:
-                        rows.append(btn_row)
-                if rows:
-                    markup = InlineKeyboardMarkup(rows)
-            log.info("returning target text to user (%d buttons)", len(urls))
-        except Exception:
-            log.debug("button parse failed", exc_info=True)
-
-        try:
-            await wait_msg.delete()
-        except TelegramError:
-            pass
-        notice = await message.reply_text(
-            to_html(txt),
-            parse_mode=ParseMode.HTML,
-            reply_markup=markup,
-            disable_web_page_preview=True,
-        )
-        asyncio.create_task(delete_later([notice, message], AUTO_DELETE))
-        return
-
-    try:
-        sent = await send_media(message.chat_id, target_msg, message.message_id, context.bot)
-    except Exception:
-        log.exception("media send failed")
-        await wait_msg.edit_text(FAIL_TEXT.format(link=link), parse_mode=ParseMode.HTML)
+        await wait_msg.edit_text(FAIL_TEXT.format(link=link), parse_mode="HTML",
+                                 disable_web_page_preview=True)
         asyncio.create_task(delete_later([wait_msg], AUTO_DELETE))
         return
 
@@ -410,6 +475,34 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except TelegramError:
         pass
 
+    # ---- text result (bypass link / join demand) ----
+    if not getattr(target_msg, "media", None):
+        raw = (target_msg.message or "").strip() or "No response from the service."
+        text, ents = rebrand_with_entities(raw, convert_entities(target_msg.entities))
+        markup = url_buttons(getattr(target_msg, "reply_markup", None))
+        try:
+            sent = await message.reply_text(
+                text, entities=ents, reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        except TelegramError:
+            log.exception("text send failed, plain bhej raha hoon")
+            sent = await message.reply_text(
+                rebrand(raw), reply_markup=markup, disable_web_page_preview=True
+            )
+        asyncio.create_task(delete_later([sent, message], AUTO_DELETE))
+        return
+
+    # ---- media ----
+    try:
+        sent = await send_media(message.chat_id, target_msg, message.message_id, context.bot)
+    except Exception:
+        log.exception("media send failed")
+        notice = await message.reply_text(FAIL_TEXT.format(link=link), parse_mode="HTML",
+                                          disable_web_page_preview=True)
+        asyncio.create_task(delete_later([notice], AUTO_DELETE))
+        return
+
     asyncio.create_task(delete_later([sent, message], AUTO_DELETE))
 
 
@@ -417,11 +510,37 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("handler error", exc_info=context.error)
 
 
+# ------------------------------------------------------------------ health
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_health_server() -> None:
+    port = _int_env("PORT", 8080)
+    try:
+        srv = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    except OSError:
+        log.warning("health server port %s busy — skip", port)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("health server listening on :%s", port)
+
+
 # ------------------------------------------------------------------ boot
 
 
 async def post_init(app: Application) -> None:
-    """PTB ke same event loop me Telethon connect karo."""
     global bridge, tclient
 
     if not (API_ID and API_HASH and SESSION_STR):
@@ -454,31 +573,6 @@ async def post_shutdown(app: Application) -> None:
             await tclient.disconnect()
         except Exception:
             pass
-
-
-class _HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = b"ok"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):
-        pass
-
-
-def start_health_server() -> None:
-    """Render ke port scan ke liye chhota HTTP server."""
-    port = _int_env("PORT", 8080)
-    try:
-        srv = HTTPServer(("0.0.0.0", port), _HealthHandler)
-    except OSError:
-        log.warning("health server port %s busy — skip", port)
-        return
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("health server listening on :%s", port)
 
 
 def main() -> None:
