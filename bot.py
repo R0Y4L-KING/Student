@@ -186,11 +186,15 @@ def rebrand_with_entities(text: str, entities):
         b16 = _py_to_u16(new_text, b_new)
         if b16 <= a16:
             continue
+        kwargs = {}
+        for attr in ("url", "user", "language", "custom_emoji_id"):
+            val = getattr(e, attr, None)
+            if val:
+                kwargs[attr] = val
         try:
-            e.offset, e.length = a16, b16 - a16
+            out.append(MessageEntity(e.type, a16, b16 - a16, **kwargs))
         except Exception:
-            continue
-        out.append(e)
+            log.debug("entity rebuild failed: %s", e.type, exc_info=True)
 
     out.sort(key=lambda x: (x.offset, x.length))
     return new_text, out
