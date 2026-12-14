@@ -549,9 +549,23 @@ async def start_markup():
 
 
 async def send_start(target, context):
+    """Start message — webview style link preview (photo file nahi)."""
     markup = await start_markup()
 
-    # 1) framed banner (download + border)
+    # text + chhupa hua direct image link -> Telegram preview card banata hai
+    if START_PIC:
+        text = f'{START_TEXT}\n<a href="{START_PIC}">\u200b</a>'
+        try:
+            return await target.reply_text(
+                text,
+                parse_mode="HTML",
+                disable_web_page_preview=False,
+                reply_markup=markup,
+            )
+        except TelegramError:
+            log.warning("preview start failed, photo fallback", exc_info=True)
+
+    # fallback 1: framed photo
     data = await get_banner_bytes()
     if data:
         try:
@@ -561,26 +575,7 @@ async def send_start(target, context):
         except TelegramError:
             log.warning("framed banner send failed", exc_info=True)
 
-    # 2) seedha URL
-    if START_PIC:
-        try:
-            return await target.reply_photo(
-                START_PIC, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
-            )
-        except TelegramError:
-            log.warning("START_PIC failed", exc_info=True)
-
-    # 3) repo ka local banner
-    if os.path.exists(BANNER_PATH):
-        try:
-            with open(BANNER_PATH, "rb") as f:
-                return await target.reply_photo(
-                    f, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
-                )
-        except TelegramError:
-            log.warning("banner send failed", exc_info=True)
-
-    # 4) plain text
+    # fallback 2: plain text
     return await target.reply_text(
         START_TEXT, parse_mode="HTML", reply_markup=markup,
         disable_web_page_preview=True,
