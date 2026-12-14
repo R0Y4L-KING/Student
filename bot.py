@@ -45,7 +45,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telethon import TelegramClient, events
+from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 # ------------------------------------------------------------------ config
@@ -241,63 +241,60 @@ def convert_entities(tg_entities) -> list[MessageEntity]:
 
 
 class TargetBridge:
-    """TARGET_BOT se baat karne ka bridge (Telethon)."""
+    """TARGET_BOT se baat karne ka bridge (Telethon) — polling based."""
 
     def __init__(self, client: TelegramClient, target: str) -> None:
         self.client = client
         self.target = target
-        self.queue: asyncio.Queue = asyncio.Queue()
         self.lock = asyncio.Lock()
-        client.add_event_handler(
-            self._on_message,
-            events.NewMessage(from_users=target, incoming=True),
-        )
-
-    async def _on_message(self, event) -> None:
-        try:
-            await self.queue.put(event.message)
-        except Exception:
-            log.exception("queue put failed")
 
     async def ask(self, link: str, timeout: int = WAIT_TIMEOUT):
-        """Link bhejo. Media ya final text jo pehle aaye woh return karo."""
+        """Link bhejo, phir seedha chat poll karke jawab dhundo."""
         async with self.lock:
-            while not self.queue.empty():
-                self.queue.get_nowait()
-
             log.info("→ sending to %s: %s", self.target, link[:60])
-            await self.client.send_message(self.target, link)
+            sent = await self.client.send_message(self.target, link)
+            start_id = sent.id
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
+            seen: set[int] = set()
 
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError("target bot reply timeout")
-
-                msg = await asyncio.wait_for(self.queue.get(), timeout=remaining)
-
-                if getattr(msg, "media", None):
-                    log.info("← media received from target")
-                    return msg
-
-                text = (msg.message or "").strip()
-                low = text.lower()
-                log.info("target text: %s", text[:100])
-
-                # join / subscribe demand -> user ko dikhana hai
-                if "join" in low or "subscribe" in low:
-                    return msg
-
-                # sirf status messages skip karo
-                if any(w in low for w in STATUS_WORDS) and not (
-                    "http://" in low or "https://" in low
-                ):
+            while loop.time() < deadline:
+                try:
+                    msgs = await self.client.get_messages(self.target, min_id=start_id, limit=20)
+                except Exception as exc:
+                    log.warning("get_messages failed: %s", exc)
+                    await asyncio.sleep(2)
                     continue
 
-                # baaki har text final hai
-                return msg
+                for m in reversed(msgs or []):
+                    if m is None or m.id in seen:
+                        continue
+                    seen.add(m.id)
+
+                    if getattr(m, "media", None):
+                        log.info("← media received (id %s)", m.id)
+                        return m
+
+                    text = (m.message or "").strip()
+                    if not text:
+                        continue
+                    low = text.lower()
+                    log.info("← target text: %s", text[:100])
+
+                    if "join" in low or "subscribe" in low:
+                        return m
+
+                    if any(w in low for w in STATUS_WORDS) and not (
+                        "http://" in low or "https://" in low
+                    ):
+                        continue
+
+                    return m
+
+                await asyncio.sleep(1.5)
+
+            raise asyncio.TimeoutError("target bot reply timeout")
 
 
 # ------------------------------------------------------------------ helpers
