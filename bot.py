@@ -26,6 +26,9 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Iterable
 
+from PIL import Image, ImageDraw
+import httpx
+
 from telegram import (
     ChatMemberAdministrator,
     ChatMemberMember,
@@ -467,6 +470,77 @@ async def send_media(chat_id: int, message, reply_to: int | None, bot):
 # ------------------------------------------------------------------ handlers
 
 
+_FRAMED_CACHE: bytes | None = None
+
+
+def _rounded_mask(size, radius):
+    m = Image.new("L", size, 0)
+    ImageDraw.Draw(m).rounded_rectangle([0, 0, size[0] - 1, size[1] - 1],
+                                        radius=radius, fill=255)
+    return m
+
+
+def make_framed_banner(raw: bytes, width: int = 900) -> bytes:
+    """Image ko chhota karke border/frame laga do."""
+    src = Image.open(io.BytesIO(raw)).convert("RGB")
+    w = min(width, src.width)
+    h = int(src.height * w / src.width)
+    img = src.resize((w, h), Image.LANCZOS)
+
+    border = 5
+    gap = 14
+    pad = gap + border
+    W, H = w + pad * 2, h + pad * 2
+
+    canvas = Image.new("RGB", (W, H), (12, 16, 24))
+    draw = ImageDraw.Draw(canvas)
+    # accent frame
+    draw.rounded_rectangle([gap // 2, gap // 2, W - gap // 2 - 1, H - gap // 2 - 1],
+                           radius=26, outline=(56, 232, 255), width=border)
+    # image rounded corners
+    mask = _rounded_mask((w, h), 16)
+    canvas.paste(img, (pad, pad), mask)
+
+    out = io.BytesIO()
+    canvas.save(out, "JPEG", quality=90, optimize=True)
+    return out.getvalue()
+
+
+async def get_banner_bytes() -> bytes | None:
+    """START_PIC ya local banner ko download karke framed bytes do (cached)."""
+    global _FRAMED_CACHE
+    if _FRAMED_CACHE:
+        return _FRAMED_CACHE
+
+    raw = None
+    if START_PIC:
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:
+                r = await c.get(START_PIC)
+                if r.status_code == 200 and r.content:
+                    raw = r.content
+        except Exception:
+            log.warning("banner download failed", exc_info=True)
+
+    if raw is None and os.path.exists(BANNER_PATH):
+        try:
+            with open(BANNER_PATH, "rb") as f:
+                raw = f.read()
+        except Exception:
+            log.warning("local banner read failed", exc_info=True)
+
+    if raw is None:
+        return None
+
+    try:
+        _FRAMED_CACHE = make_framed_banner(raw)
+        log.info("banner framed (%d bytes)", len(_FRAMED_CACHE))
+        return _FRAMED_CACHE
+    except Exception:
+        log.warning("banner framing failed", exc_info=True)
+        return raw
+
+
 async def start_markup():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📣 Channel", url=CHANNEL_URL, style="primary"),
@@ -477,7 +551,17 @@ async def start_markup():
 async def send_start(target, context):
     markup = await start_markup()
 
-    # 1) START_PIC url (Telegram khud fetch karta hai)
+    # 1) framed banner (download + border)
+    data = await get_banner_bytes()
+    if data:
+        try:
+            return await target.reply_photo(
+                data, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
+            )
+        except TelegramError:
+            log.warning("framed banner send failed", exc_info=True)
+
+    # 2) seedha URL
     if START_PIC:
         try:
             return await target.reply_photo(
@@ -486,7 +570,7 @@ async def send_start(target, context):
         except TelegramError:
             log.warning("START_PIC failed", exc_info=True)
 
-    # 2) repo ka local banner
+    # 3) repo ka local banner
     if os.path.exists(BANNER_PATH):
         try:
             with open(BANNER_PATH, "rb") as f:
@@ -496,7 +580,7 @@ async def send_start(target, context):
         except TelegramError:
             log.warning("banner send failed", exc_info=True)
 
-    # 3) plain text
+    # 4) plain text
     return await target.reply_text(
         START_TEXT, parse_mode="HTML", reply_markup=markup,
         disable_web_page_preview=True,
