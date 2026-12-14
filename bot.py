@@ -631,6 +631,92 @@ async def on_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.warning("back edit failed", exc_info=True)
 
 
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    u = update.effective_user
+    if u:
+        await update.effective_message.reply_text(f"<code>{u.id}</code>", parse_mode="HTML")
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if OWNER_ID and update.effective_user and update.effective_user.id != OWNER_ID:
+        return
+
+    ready = bool(bridge and tclient and tclient.is_connected())
+    try:
+        me = await context.bot.get_me()
+        bot_name = f"@{me.username}"
+    except Exception:
+        bot_name = "?"
+
+    target_id = "-"
+    if ready:
+        try:
+            ent = await tclient.get_entity(TARGET_BOT)
+            target_id = str(ent.id)
+        except Exception as exc:
+            target_id = f"resolve failed: {exc}"
+
+    await update.effective_message.reply_text(
+        f"<b>Status</b>\n"
+        f"Bot: <code>{bot_name}</code>\n"
+        f"Target: <code>{TARGET_BOT}</code> (id {target_id})\n"
+        f"Bridge: {'✅ ready' if bridge else '❌ none'}\n"
+        f"Session: {'✅ connected' if ready else '❌ not connected'}\n"
+        f"Auto delete: {AUTO_DELETE}s | Timeout: {WAIT_TIMEOUT}s",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/debug <link> — target bot se seedha baat karke raw jawab dikhata hai."""
+    if OWNER_ID and update.effective_user and update.effective_user.id != OWNER_ID:
+        return
+
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /debug <link>")
+        return
+
+    if not (bridge and tclient and tclient.is_connected()):
+        await update.effective_message.reply_text("❌ bridge not ready")
+        return
+
+    link = extract_link(context.args[0]) or context.args[0].strip()
+    msg = await update.effective_message.reply_text("🔍 debug: sending to target…")
+
+    try:
+        ent = await tclient.get_entity(TARGET_BOT)
+        info = f"target: {getattr(ent, 'username', TARGET_BOT)} (id {ent.id})"
+    except Exception as exc:
+        info = f"target resolve failed: {exc}"
+
+    try:
+        res = await bridge.ask(link, timeout=30)
+    except asyncio.TimeoutError:
+        await msg.edit_text(f"❌ No reply from target in 30s\n{info}")
+        return
+    except Exception as exc:
+        await msg.edit_text(f"❌ Error: {exc}\n{info}")
+        return
+
+    has_media = bool(getattr(res, "media", None))
+    text = (res.message or "").strip()[:900] or "(no text)"
+    await msg.edit_text(
+        f"{info}\nmedia: {has_media}\n\n{text}",
+        disable_web_page_preview=True,
+    )
+
+
+async def on_join_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    if await check_fsub(update, context):
+        try:
+            await query.message.delete()
+        except TelegramError:
+            pass
+        await send_start(query.message.chat, context)
+
+
 async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message or not message.text:
