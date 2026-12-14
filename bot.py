@@ -102,9 +102,8 @@ ABOUT_TEXT = (
 
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "https://t.me/ModAppsKing").strip()
 
-WAIT_TEXT = "🔗 <b>Bypassing…</b>\n<blockquote>{link}</blockquote>"
+WAIT_TEXT = "🔗 <b>Bypassing…</b>"
 FAIL_TEXT = ("❌ <b>No response from the service.</b>\n"
-             "<blockquote>{link}</blockquote>\n"
              "Try again in a minute, or send /status.")
 
 # ------------------------------------------------------------------ state
