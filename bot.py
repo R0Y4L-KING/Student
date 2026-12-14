@@ -45,7 +45,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 # ------------------------------------------------------------------ config
@@ -241,16 +241,50 @@ def convert_entities(tg_entities) -> list[MessageEntity]:
 
 
 class TargetBridge:
-    """TARGET_BOT se baat karne ka bridge (Telethon) — polling based."""
+    """TARGET_BOT bridge — poll + event dono, jo pehle mile woh use karo."""
 
     def __init__(self, client: TelegramClient, target: str) -> None:
         self.client = client
         self.target = target
         self.lock = asyncio.Lock()
+        self.queue: asyncio.Queue = asyncio.Queue()
+        client.add_event_handler(
+            self._on_message,
+            events.NewMessage(from_users=target, incoming=True),
+        )
+
+    async def _on_message(self, event) -> None:
+        try:
+            await self.queue.put(event.message)
+        except Exception:
+            log.exception("queue put failed")
+
+    @staticmethod
+    def _classify(m):
+        """Final jawab ho to message return karo, warna None."""
+        if m is None:
+            return None
+        if getattr(m, "media", None):
+            log.info("← media received (id %s)", m.id)
+            return m
+        text = (m.message or "").strip()
+        if not text:
+            return None
+        low = text.lower()
+        log.info("← target text: %s", text[:100])
+        if "join" in low or "subscribe" in low:
+            return m
+        if any(w in low for w in STATUS_WORDS) and not (
+            "http://" in low or "https://" in low
+        ):
+            return None
+        return m
 
     async def ask(self, link: str, timeout: int = WAIT_TIMEOUT):
-        """Link bhejo, phir seedha chat poll karke jawab dhundo."""
         async with self.lock:
+            while not self.queue.empty():
+                self.queue.get_nowait()
+
             log.info("→ sending to %s: %s", self.target, link[:60])
             sent = await self.client.send_message(self.target, link)
             start_id = sent.id
@@ -260,39 +294,31 @@ class TargetBridge:
             seen: set[int] = set()
 
             while loop.time() < deadline:
+                # 1) event se aaya kuch?
+                try:
+                    m = await asyncio.wait_for(self.queue.get(), timeout=1.2)
+                    if m.id not in seen:
+                        seen.add(m.id)
+                        res = self._classify(m)
+                        if res is not None:
+                            return res
+                except asyncio.TimeoutError:
+                    pass
+
+                # 2) chat seedha poll karo
                 try:
                     msgs = await self.client.get_messages(self.target, min_id=start_id, limit=20)
                 except Exception as exc:
                     log.warning("get_messages failed: %s", exc)
-                    await asyncio.sleep(2)
                     continue
 
                 for m in reversed(msgs or []):
                     if m is None or m.id in seen:
                         continue
                     seen.add(m.id)
-
-                    if getattr(m, "media", None):
-                        log.info("← media received (id %s)", m.id)
-                        return m
-
-                    text = (m.message or "").strip()
-                    if not text:
-                        continue
-                    low = text.lower()
-                    log.info("← target text: %s", text[:100])
-
-                    if "join" in low or "subscribe" in low:
-                        return m
-
-                    if any(w in low for w in STATUS_WORDS) and not (
-                        "http://" in low or "https://" in low
-                    ):
-                        continue
-
-                    return m
-
-                await asyncio.sleep(1.5)
+                    res = self._classify(m)
+                    if res is not None:
+                        return res
 
             raise asyncio.TimeoutError("target bot reply timeout")
 
