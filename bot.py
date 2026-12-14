@@ -123,15 +123,32 @@ def rebrand(text: str) -> str:
     return text
 
 
+def _utf16_len(s: str) -> int:
+    return sum(2 if ord(c) > 0xFFFF else 1 for c in s)
+
+
+def _u16_to_py(text: str, u16: int) -> int:
+    """UTF-16 offset -> python string index."""
+    acc = 0
+    for i, ch in enumerate(text):
+        if acc >= u16:
+            return i
+        acc += 2 if ord(ch) > 0xFFFF else 1
+    return len(text)
+
+
+def _py_to_u16(text: str, py: int) -> int:
+    return _utf16_len(text[:max(0, min(py, len(text)))])
+
+
 def rebrand_with_entities(text: str, entities):
-    """Text replace karo aur entity offsets ko sahi se remap karo."""
+    """Text replace karo aur entity offsets (UTF-16) sahi se remap karo."""
     OLD_NAMES = ("@Nick_Bypass_Bot", "@nick_bypass_bot", "@nickbypassbot",
                  "Nick_Bypass_Bot", "Nick Bypass Bot")
     NEW_NAME = "@ModAppsKing"
 
-    # non-overlapping replacements (lambe pattern pehle)
     patterns = sorted(OLD_NAMES, key=len, reverse=True)
-    repls = []          # (start, old_len, new_len)
+    repls = []          # (py_start, old_len, new_len)
     pieces = []
     i = 0
     while i < len(text):
@@ -150,25 +167,27 @@ def rebrand_with_entities(text: str, entities):
 
     new_text = "".join(pieces)
 
-    def map_pos(pos: int) -> int:
+    def map_py(pos: int) -> int:
         shift = 0
         for s, ol, nl in repls:
             if pos >= s + ol:
                 shift += nl - ol
             elif pos > s:
-                return s + shift          # replacement ke andar -> uske shuru pe
+                return s + shift
         return pos + shift
 
     out = []
     for e in entities or []:
-        a = map_pos(e.offset)
-        b = map_pos(e.offset + e.length)
-        a = max(0, min(a, len(new_text)))
-        b = max(a, min(b, len(new_text)))
-        if b <= a:
+        a_py = _u16_to_py(text, e.offset)
+        b_py = _u16_to_py(text, e.offset + e.length)
+        a_new = map_py(a_py)
+        b_new = map_py(b_py)
+        a16 = _py_to_u16(new_text, a_new)
+        b16 = _py_to_u16(new_text, b_new)
+        if b16 <= a16:
             continue
         try:
-            e.offset, e.length = a, b - a
+            e.offset, e.length = a16, b16 - a16
         except Exception:
             continue
         out.append(e)
@@ -548,33 +567,42 @@ async def on_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         asyncio.create_task(delete_later([wait_msg], AUTO_DELETE))
         return
 
-    try:
-        await wait_msg.delete()
-    except TelegramError:
-        pass
-
     # ---- text result (bypass link / join demand) ----
     if not getattr(target_msg, "media", None):
         raw = (target_msg.message or "").strip() or "No response from the service."
         text, ents = rebrand_with_entities(raw, convert_entities(target_msg.entities))
         markup = url_buttons(getattr(target_msg, "reply_markup", None))
         log.info("sending text: len=%d entities=%d", len(text), len(ents))
+        sent = None
         try:
             sent = await message.reply_text(
                 text, entities=ents or None, reply_markup=markup,
                 disable_web_page_preview=True,
             )
         except TelegramError as exc:
-            log.warning("entity send failed (%s) — entities drop karke retry", exc)
-            sent = await message.reply_text(
-                text, reply_markup=markup, disable_web_page_preview=True
-            )
+            log.warning("entity send failed (%s) — plain retry", exc)
+            try:
+                sent = await message.reply_text(
+                    text, reply_markup=markup, disable_web_page_preview=True
+                )
+            except TelegramError as exc2:
+                log.error("plain send also failed: %s", exc2)
+                sent = await message.reply_text(rebrand(raw)[:3900])
+
+        try:
+            await wait_msg.delete()
+        except TelegramError:
+            pass
         asyncio.create_task(delete_later([sent, message], AUTO_DELETE))
         return
 
     # ---- media ----
     try:
         sent = await send_media(message.chat_id, target_msg, message.message_id, context.bot)
+        try:
+            await wait_msg.delete()
+        except TelegramError:
+            pass
     except Exception:
         log.exception("media send failed")
         notice = await message.reply_text(FAIL_TEXT.format(link=link), parse_mode="HTML",
