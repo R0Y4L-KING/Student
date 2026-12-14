@@ -1,10 +1,11 @@
 services:
-  - type: worker
+  - type: web
     name: student-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
+    healthCheckPath: /
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION

@@ -22,7 +22,9 @@ import asyncio
 import io
 import logging
 import os
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Iterable
 
 from telegram import (
@@ -367,9 +369,36 @@ async def post_shutdown(app: Application) -> None:
             pass
 
 
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_health_server() -> None:
+    """Render ke port scan ke liye chhota HTTP server."""
+    port = _int_env("PORT", 8080)
+    try:
+        srv = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    except OSError:
+        log.warning("health server port %s busy — skip", port)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("health server listening on :%s", port)
+
+
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN missing")
+
+    start_health_server()
 
     app = (
         Application.builder()
