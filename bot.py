@@ -75,7 +75,9 @@ TARGET_BOT = os.environ.get("TARGET_BOT", "@Nick_Bypass_Bot").strip()
 OWNER_ID = _int_env("OWNER_ID", 0)
 AUTO_DELETE = _int_env("AUTO_DELETE", 60)
 WAIT_TIMEOUT = _int_env("WAIT_TIMEOUT", 60)
-START_PIC = os.environ.get("START_PIC", "").strip()
+START_PIC = os.environ.get(
+    "START_PIC", "https://i.ibb.co/JWC1rZgW/grok-image-d06awv.jpg"
+).strip()
 BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.jpg")
 
 FSUB_CHANNELS = [
@@ -369,10 +371,12 @@ async def check_fsub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
         return True
 
     buttons = [
-        [InlineKeyboardButton(f"Join {ch}", url=f"https://t.me/{ch.lstrip('@')}")]
+        [InlineKeyboardButton(f"📣 Join {ch}", url=f"https://t.me/{ch.lstrip('@')}",
+                              style="primary")]
         for ch in missing
     ]
-    buttons.append([InlineKeyboardButton("✅ I have joined", callback_data="check_join")])
+    buttons.append([InlineKeyboardButton("✅ I have joined", callback_data="check_join",
+                                         style="success")])
 
     await update.effective_message.reply_text(
         "<b>🔒 Join required</b>\n\n"
@@ -466,15 +470,24 @@ async def send_media(chat_id: int, message, reply_to: int | None, bot):
 
 async def start_markup():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📣 Channel", url=CHANNEL_URL),
-         InlineKeyboardButton("ℹ️ About", callback_data="about")],
+        [InlineKeyboardButton("📣 Channel", url=CHANNEL_URL, style="primary"),
+         InlineKeyboardButton("ℹ️ About", callback_data="about", style="success")],
     ])
 
 
 async def send_start(target, context):
     markup = await start_markup()
 
-    # 1) repo me banner hai?
+    # 1) START_PIC url (Telegram khud fetch karta hai)
+    if START_PIC:
+        try:
+            return await target.reply_photo(
+                START_PIC, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
+            )
+        except TelegramError:
+            log.warning("START_PIC failed", exc_info=True)
+
+    # 2) repo ka local banner
     if os.path.exists(BANNER_PATH):
         try:
             with open(BANNER_PATH, "rb") as f:
@@ -483,15 +496,6 @@ async def send_start(target, context):
                 )
         except TelegramError:
             log.warning("banner send failed", exc_info=True)
-
-    # 2) START_PIC url
-    if START_PIC:
-        try:
-            return await target.reply_photo(
-                START_PIC, caption=START_TEXT, parse_mode="HTML", reply_markup=markup
-            )
-        except TelegramError:
-            log.warning("START_PIC failed", exc_info=True)
 
     # 3) plain text
     return await target.reply_text(
