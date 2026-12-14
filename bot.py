@@ -79,7 +79,7 @@ OWNER_ID = _int_env("OWNER_ID", 0)
 AUTO_DELETE = _int_env("AUTO_DELETE", 60)
 WAIT_TIMEOUT = _int_env("WAIT_TIMEOUT", 60)
 START_PIC = os.environ.get(
-    "START_PIC", "https://i.ibb.co/JWC1rZgW/grok-image-d06awv.jpg"
+    "START_PIC", "https://i.ibb.co/W4vBpPxB/banner.jpg"
 ).strip()
 BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.jpg")
 
